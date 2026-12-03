@@ -104,6 +104,30 @@ Key options:
 | `TRANSLATIONS.DEFAULT_LOCALE` | Initial UI locale. |
 | `EXTENSIONS.ENABLED` | Identifiers of front-end extensions to load. |
 
+### Server upload limits
+
+`MAX_UPLOAD_BYTES` (50 MiB by default) is an application limit, not an override
+of PHP or web-server limits. PHP processes multipart uploads before Codiware runs.
+The effective `upload_max_filesize` must allow each individual file, and
+`post_max_size` must allow the complete batch plus multipart overhead. For example,
+to support files up to the default application limit, configure the PHP web SAPI:
+
+```ini
+upload_max_filesize = 50M
+post_max_size = 64M
+```
+
+Apply these settings to the PHP configuration used by the web application
+(not just CLI PHP) and reload the relevant service. Reverse-proxy and web-server
+request-size limits must also allow the request. Larger multi-file batches may
+require a larger `post_max_size` or smaller batches. Codiware does not change
+server limits at runtime.
+
+Upload errors now identify PHP file-size, request-size, partial-upload and
+temporary-directory failures instead of attempting to move failed uploads.
+Requests rejected by a proxy or web server before reaching PHP must be diagnosed
+in that server's logs.
+
 ## Development server
 
 ```bash
