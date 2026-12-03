@@ -74,7 +74,7 @@ final class CodiwareMiddleware implements MiddlewareInterface
         $this->user = $userContext ?? new UserContext();
         $this->basePath = $this->normalizeBasePath($basePath ?? $config->basePath());
 
-        $this->workspaces = new WorkspaceResolver($config);
+        $this->workspaces = new WorkspaceResolver($config, new GitService($config, $this->logger));
         $this->pathGuard = new PathGuard($config);
 
         $this->router = new Router();
@@ -156,6 +156,8 @@ final class CodiwareMiddleware implements MiddlewareInterface
         $console = new ConsoleController($this->responses, $this->workspaces, $this->pathGuard, $consoleService);
 
         // Shell + assets
+        $this->router->get('/repo/{workspacePath*}/worktrees/{worktree}', [$shell, 'open']);
+        $this->router->get('/repo/{workspacePath*}/worktrees/{worktree}/', [$shell, 'open']);
         $this->router->get('/repo/{workspacePath*}', [$shell, 'open']);
         $this->router->get('/assets/{assetPath*}', [$assets, 'serve']);
 
@@ -179,16 +181,23 @@ final class CodiwareMiddleware implements MiddlewareInterface
         // Git
         $this->router->get('/git/status', [$git, 'status']);
         $this->router->get('/git/diff', [$git, 'diff']);
+        $this->router->get('/git/conflict', [$git, 'conflict']);
+        $this->router->put('/git/conflict', [$git, 'saveConflict']);
         $this->router->get('/git/blame', [$git, 'blame']);
         $this->router->post('/git/discard', [$git, 'discard']);
         $this->router->post('/git/stage', [$git, 'stage']);
         $this->router->post('/git/unstage', [$git, 'unstage']);
         $this->router->post('/git/commit', [$git, 'commit']);
+        $this->router->post('/git/finish-operation', [$git, 'finishOperation']);
         $this->router->post('/git/amend', [$git, 'amend']);
         $this->router->post('/git/push', [$git, 'push']);
         $this->router->post('/git/pull', [$git, 'pull']);
         $this->router->post('/git/fetch', [$git, 'fetch']);
         $this->router->get('/git/branches', [$git, 'branches']);
+        $this->router->get('/git/worktrees', [$git, 'worktrees']);
+        $this->router->post('/git/create-worktree', [$git, 'createWorktree']);
+        $this->router->post('/git/delete-worktree', [$git, 'deleteWorktree']);
+        $this->router->post('/git/merge-worktree', [$git, 'mergeWorktree']);
         $this->router->post('/git/checkout', [$git, 'checkout']);
         $this->router->post('/git/delete-branch', [$git, 'deleteBranch']);
         $this->router->post('/git/cherry-pick', [$git, 'cherryPick']);

@@ -5,6 +5,7 @@ namespace kabachello\Codiware\Service;
 
 use kabachello\Codiware\Middleware\CodiwareConfig;
 use kabachello\Codiware\Exception\CodiwareException;
+use kabachello\Codiware\Workspace\PathGuard;
 use kabachello\Codiware\Workspace\WorkspaceRoot;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Process\Process;
@@ -38,6 +39,260 @@ final class GitService
             || is_file($root->path . DIRECTORY_SEPARATOR . '.git');
     }
 
+    /** @return array<int,array{title:string,path:string,branch:?string,main:bool,locked:bool,missing:bool}> */
+    public function worktrees(WorkspaceRoot $root): array
+    {
+        $this->requireRepo($root);
+        $records = explode("\0\0", $this->run($root, ['worktree', 'list', '--porcelain', '-z']));
+        $trees = [];
+        foreach ($records as $record) {
+            $fields = [];
+            foreach (explode("\0", $record) as $line) {
+                if ($line === '') {
+                    continue;
+                }
+                [$key, $value] = array_pad(explode(' ', $line, 2), 2, '');
+                $fields[$key] = $value;
+            }
+            if (!isset($fields['worktree'])) {
+                continue;
+            }
+            $path = $fields['worktree'];
+            $trees[] = [
+                'title' => basename(str_replace('\\', '/', $path)),
+                'path' => realpath($path) ?: $path,
+                'branch' => isset($fields['branch']) ? preg_replace('~^refs/heads/~', '', $fields['branch']) : null,
+                'main' => $trees === [],
+                'locked' => isset($fields['locked']),
+                'missing' => !is_dir($path),
+            ];
+        }
+        return $trees;
+    }
+
+    public function worktreeRoot(WorkspaceRoot $root, string $title): WorkspaceRoot
+    {
+        $matches = array_values(array_filter(
+            $this->worktrees($root),
+            static fn (array $tree): bool => !$tree['main'] && $tree['title'] === $title && !$tree['missing']
+        ));
+        if (count($matches) !== 1) {
+            throw new CodiwareException(
+                count($matches) > 1 ? 'Worktree title "' . $title . '" is ambiguous.' : 'Worktree "' . $title . '" was not found.',
+                count($matches) > 1 ? 'worktree_ambiguous' : 'worktree_not_found',
+                404,
+                ['title' => $title]
+            );
+        }
+        return new WorkspaceRoot($root->alias, $matches[0]['path'], $root->label);
+    }
+
+    /** Create beside the main repository; Git reuses a matching branch or creates it from HEAD. */
+    public function createWorktree(WorkspaceRoot $root, string $title): array
+    {
+        if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*$/D', $title) !== 1 || str_ends_with($title, '.')) {
+            throw new CodiwareException('Use a worktree title containing letters, digits, dots, underscores or hyphens, starting with a letter or digit and not ending with a dot.', 'worktree_title_invalid', 400);
+        }
+        $trees = $this->worktrees($root);
+        foreach ($trees as $tree) {
+            if (!$tree['main'] && $tree['title'] === $title) {
+                throw new CodiwareException('A worktree with this title already exists.', 'worktree_exists', 409);
+            }
+        }
+        $path = $trees[0]['path'] . '.worktrees' . DIRECTORY_SEPARATOR . $title;
+        $console = $this->consoleCapture($root, ['worktree', 'add', '--', $path]);
+        if (!$console['ok']) {
+            throw $this->consoleFailure('worktree add', $console);
+        }
+        return ['title' => $title, 'console' => $console];
+    }
+
+    public function deleteWorktree(WorkspaceRoot $root, string $title, ?string $branch = null): array
+    {
+        $target = $this->worktreeRoot($root, $title);
+        if (realpath($target->path) === realpath($root->path)) {
+            throw new CodiwareException('Switch to another worktree before deleting the current worktree.', 'worktree_current', 409);
+        }
+        $main = null;
+        if ($branch !== null) {
+            $actualBranch = trim($this->run($target, ['symbolic-ref', '--quiet', '--short', 'HEAD'], expectExit: [0, 1]));
+            if ($branch === '' || $actualBranch !== $branch) {
+                throw new CodiwareException('The worktree branch changed or is detached. Refresh the worktree menu and try again.', 'worktree_branch_changed', 409);
+            }
+            $trees = $this->worktrees($root);
+            $main = new WorkspaceRoot($root->alias, $trees[0]['path'], $root->label);
+            $head = $this->run($target, ['rev-parse', '--verify', 'HEAD']);
+            $destinations = [$this->run($main, ['rev-parse', '--verify', 'HEAD'])];
+            $upstream = trim($this->run($target, ['for-each-ref', '--format=%(upstream)', 'refs/heads/' . $branch]));
+            if ($upstream !== '') {
+                $destinations[] = $upstream;
+            }
+            foreach ($destinations as $destination) {
+                $check = $this->consoleCapture($target, ['merge-base', '--is-ancestor', trim($head), trim($destination)]);
+                if ($check['exit_code'] === 1) {
+                    throw new CodiwareException('Branch "' . $branch . '" has commits not merged into the main checkout or its upstream. The worktree and branch were kept.', 'worktree_branch_unmerged', 409);
+                }
+                if (!$check['ok']) {
+                    throw $this->consoleFailure('check branch merge status', $check);
+                }
+            }
+        }
+        $console = $this->consoleCapture($root, ['worktree', 'remove', '--', $target->path]);
+        if (!$console['ok']) {
+            throw $this->consoleFailure('worktree remove', $console);
+        }
+        if ($main !== null) {
+            $deleted = $this->consoleCapture($main, ['branch', '-d', '--', $branch]);
+            $console = [
+                'command' => $console['command'] . "\n" . $deleted['command'],
+                'output' => $console['output'] . "\n" . $deleted['output'],
+                'exit_code' => $deleted['exit_code'],
+                'ok' => $deleted['ok'],
+            ];
+            if (!$console['ok']) {
+                throw $this->consoleFailure('worktree removed, but local branch "' . $branch . '" was kept; delete branch', $console);
+            }
+        }
+        return ['title' => $title, 'branch' => $branch, 'console' => $console];
+    }
+
+    /** Commits are compared to the main checkout's HEAD, not to an upstream or a branch named "main". */
+    public function worktreeMergeState(WorkspaceRoot $root): ?array
+    {
+        $main = $this->worktrees($root)[0];
+        if (realpath($main['path']) === realpath($root->path)) {
+            return null;
+        }
+        $target = new WorkspaceRoot($root->alias, $main['path'], $root->label);
+        $sourceHead = trim($this->run($root, ['rev-parse', '--verify', '--quiet', 'HEAD'], expectExit: [0, 1]));
+        $state = [
+            'source_head' => $sourceHead,
+            'target_head' => null,
+            'target_branch' => $main['branch'],
+            'commits' => 0,
+            'blocked_reason' => null,
+        ];
+        if ($main['missing'] || !$this->isRepository($target)) {
+            $state['blocked_reason'] = 'main_missing';
+            return $state;
+        }
+        $targetHead = trim($this->run($target, ['rev-parse', '--verify', '--quiet', 'HEAD'], expectExit: [0, 1]));
+        $state['target_head'] = $targetHead;
+        if ($sourceHead === '' || $targetHead === '') {
+            $state['blocked_reason'] = 'no_head';
+            return $state;
+        }
+        $state['commits'] = (int)trim($this->run($root, ['rev-list', '--count', $targetHead . '..' . $sourceHead]));
+        if ($main['branch'] === null) {
+            $state['blocked_reason'] = 'main_detached';
+        } elseif ($this->hasUnfinishedOperation($target)) {
+            $state['blocked_reason'] = 'main_busy';
+        } elseif (trim($this->run($target, ['status', '--porcelain', '--untracked-files=all'])) !== '') {
+            $state['blocked_reason'] = 'main_dirty';
+        } elseif ($this->hasUnfinishedOperation($root)) {
+            $state['blocked_reason'] = 'source_busy';
+        } elseif ($state['commits'] > 0 && $this->wouldOverwriteIgnoredFiles($target, $targetHead, $sourceHead)) {
+            $state['blocked_reason'] = 'main_ignored';
+        }
+        return $state;
+    }
+
+    public function mergeWorktree(WorkspaceRoot $root, array $expected, ?string $authorName, ?string $authorEmail): array
+    {
+        $state = $this->worktreeMergeState($root);
+        if ($state === null) {
+            throw new CodiwareException('Open a linked worktree before merging into the main checkout.', 'worktree_merge_requires_worktree', 400);
+        }
+        if ($state['blocked_reason'] !== null) {
+            $reasons = [
+                'main_missing' => 'The main checkout is unavailable.',
+                'main_detached' => 'The main checkout is not on a branch. Select a branch there first.',
+                'no_head' => 'Both checkouts need an initial commit before merging.',
+                'main_busy' => 'Finish or abort the unfinished Git operation in the main checkout first.',
+                'main_dirty' => 'The main checkout has uncommitted changes. Commit or discard them there first.',
+                'source_busy' => 'Finish or abort the unfinished Git operation in this worktree first.',
+                'main_ignored' => 'The merge could overwrite ignored local files in the main checkout. Move or back them up there first.',
+            ];
+            throw new CodiwareException(
+                $reasons[$state['blocked_reason']],
+                'worktree_merge_blocked',
+                409,
+                ['reason' => $state['blocked_reason'], 'open_main' => true]
+            );
+        }
+        foreach (['source_head', 'target_head', 'target_branch'] as $key) {
+            if (!isset($expected[$key]) || $expected[$key] !== $state[$key]) {
+                throw new CodiwareException('The source or main checkout changed. Review the updated commits and confirm the merge again.', 'worktree_merge_changed', 409);
+            }
+        }
+        if ($state['commits'] === 0) {
+            throw new CodiwareException('All commits are already present in the main checkout.', 'worktree_merge_empty', 409);
+        }
+        $main = $this->worktrees($root)[0];
+        $target = new WorkspaceRoot($root->alias, $main['path'], $root->label);
+        $env = [];
+        if ($authorName !== null && $authorName !== '' && $authorEmail !== null && $authorEmail !== '') {
+            $env = [
+                'GIT_AUTHOR_NAME' => $authorName,
+                'GIT_AUTHOR_EMAIL' => $authorEmail,
+                'GIT_COMMITTER_NAME' => $authorName,
+                'GIT_COMMITTER_EMAIL' => $authorEmail,
+            ];
+        }
+        $console = $this->consoleCapture($target, ['merge', '--no-edit', '--no-autostash', '--no-overwrite-ignore', $state['source_head']], $env);
+        if (!$console['ok']) {
+            $failure = $this->consoleFailure('merge worktree', $console);
+            $conflicts = trim($this->run($target, ['diff', '--name-only', '--diff-filter=U'])) !== '';
+            throw new CodiwareException(
+                $conflicts
+                    ? 'The merge has conflicts in the main checkout. Open the main checkout to resolve them or abort the merge. Nothing was pushed.'
+                    : 'The merge failed in the main checkout. Open it to review the Git state. Nothing was pushed.',
+                $conflicts ? 'worktree_merge_conflicts' : 'worktree_merge_failed',
+                409,
+                ['console' => $console, 'open_main' => true],
+                $failure
+            );
+        }
+        return [
+            'operation' => 'merge-worktree',
+            'branch' => $state['target_branch'],
+            'commits' => $state['commits'],
+            'console' => $console,
+        ];
+    }
+
+    private function hasUnfinishedOperation(WorkspaceRoot $root): bool
+    {
+        $gitDir = trim($this->run($root, ['rev-parse', '--absolute-git-dir']));
+        foreach (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer', 'BISECT_LOG'] as $marker) {
+            if (file_exists($gitDir . DIRECTORY_SEPARATOR . $marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function wouldOverwriteIgnoredFiles(WorkspaceRoot $root, string $targetHead, string $sourceHead): bool
+    {
+        $ignored = $this->run($root, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z']);
+        if ($ignored === '') {
+            return false;
+        }
+        $changed = explode("\0", $this->run($root, ['diff', '--name-only', '-z', $targetHead, $sourceHead]));
+        foreach (explode("\0", $ignored) as $local) {
+            $local = rtrim($local, '/');
+            if ($local === '') {
+                continue;
+            }
+            foreach ($changed as $path) {
+                if ($path !== '' && ($path === $local || str_starts_with($path, $local . '/') || str_starts_with($local, $path . '/'))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private function requireRepo(WorkspaceRoot $root): void
     {
         if (!$this->isRepository($root)) {
@@ -69,7 +324,77 @@ final class GitService
         $this->requireRepo($root);
         // -z separator avoids quoting issues for paths with spaces/utf-8.
         $out = $this->run($root, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '-z']);
-        return $this->enrichPublicationState($root, $this->parseStatusV2($out));
+        $status = $this->enrichPublicationState($root, $this->parseStatusV2($out));
+        $status['worktree_merge'] = $this->worktreeMergeState($root);
+        $status['operation'] = $this->pendingOperation($root, $status['files']);
+        return $status;
+    }
+
+    private function pendingOperation(WorkspaceRoot $root, array $files): ?array
+    {
+        $dir = trim($this->run($root, ['rev-parse', '--absolute-git-dir']));
+        if (is_dir($dir . DIRECTORY_SEPARATOR . 'rebase-merge') || is_dir($dir . DIRECTORY_SEPARATOR . 'rebase-apply')) {
+            return null;
+        }
+        $read = static function (string $path): string {
+            if (!is_file($path)) {
+                return '';
+            }
+            $content = @file_get_contents($path);
+            if ($content === false) {
+                throw new CodiwareException('Cannot read Git operation state.', 'read_failed', 500);
+            }
+            return $content;
+        };
+        $merge = $read($dir . DIRECTORY_SEPARATOR . 'MERGE_HEAD');
+        $pick = $read($dir . DIRECTORY_SEPARATOR . 'CHERRY_PICK_HEAD');
+        $type = $merge !== '' ? 'merge' : ($pick !== '' ? 'cherry-pick' : null);
+        if ($type === null) {
+            return null;
+        }
+        $conflicts = count(array_filter($files, static fn (array $file): bool => $file['conflict']));
+        $head = $this->run($root, ['rev-parse', 'HEAD']);
+        return [
+            'type' => $type,
+            'conflicts' => $conflicts,
+            'ready' => $conflicts === 0,
+            'message' => trim(preg_replace('/^#.*$/m', '', $read($dir . DIRECTORY_SEPARATOR . 'MERGE_MSG'))),
+            'token' => hash('sha256', $type . "\0" . $head . "\0" . $merge . "\0" . $pick . "\0" . $read($dir . DIRECTORY_SEPARATOR . 'sequencer' . DIRECTORY_SEPARATOR . 'todo')),
+        ];
+    }
+
+    public function finishOperation(WorkspaceRoot $root, string $token, bool $abort, string $message, ?string $authorName, ?string $authorEmail): array
+    {
+        $status = $this->status($root);
+        $operation = $status['operation'];
+        if ($operation === null || !hash_equals($operation['token'], $token)) {
+            throw new CodiwareException('The Git operation changed. Refresh the Git panel and try again.', 'git_operation_stale', 409);
+        }
+        if (!$abort && !$operation['ready']) {
+            throw new CodiwareException('Resolve and stage all conflicts before committing.', 'merge_unresolved', 409);
+        }
+        $type = $operation['type'];
+        $env = [];
+        if ($abort) {
+            $args = [$type, '--abort'];
+        } elseif ($type === 'cherry-pick') {
+            // Let Git preserve authorship and advance/finish its sequencer.
+            $args = ['-c', 'core.editor=true', 'cherry-pick', '--continue'];
+            $env = ['GIT_COMMITTER_NAME' => $authorName ?? '', 'GIT_COMMITTER_EMAIL' => $authorEmail ?? ''];
+        } else {
+            $message = trim($message) !== '' ? $message : $operation['message'];
+            return $this->commit($root, $message, $authorName, $authorEmail);
+        }
+        $console = $this->consoleCapture($root, $args, $env);
+        if (!$console['ok']) {
+            throw $this->consoleFailure($type . ($abort ? ' abort' : ' continue'), $console);
+        }
+        return [
+            'operation' => $abort ? 'abort' : 'commit',
+            'branch' => $status['branch'],
+            'message' => trim($console['output']),
+            'console' => $console,
+        ];
     }
 
     /**
@@ -185,6 +510,92 @@ final class GitService
             'old' => $oldContent,
             'new' => $newContent,
         ];
+    }
+
+    /** Return the actual index stages, not HEAD guesses (also correct during rebase). */
+    public function conflict(WorkspaceRoot $root, string $path): array
+    {
+        $this->requireRepo($root);
+        $guard = new PathGuard($this->config);
+        $abs = $guard->resolveInside($root, $path, false);
+        if (is_link($abs)) {
+            throw new CodiwareException('Symbolic-link conflicts cannot be edited as text.', 'merge_unsupported', 400);
+        }
+        if (file_exists($abs)) {
+            $guard->resolveInside($root, $path);
+            if (!is_file($abs)) {
+                throw new CodiwareException('Only regular text-file conflicts can be edited here.', 'merge_unsupported', 400);
+            }
+        }
+        $path = $guard->relativize($root, $abs);
+        $entries = $this->run($root, ['--literal-pathspecs', 'ls-files', '--unmerged', '-z', '--', $path]);
+        if ($entries === '') {
+            throw new CodiwareException('This file is no longer conflicted. Reopen it from Git status.', 'merge_not_conflicted', 409);
+        }
+        $sides = [
+            'base' => ['exists' => false, 'content' => ''],
+            'ours' => ['exists' => false, 'content' => ''],
+            'theirs' => ['exists' => false, 'content' => ''],
+        ];
+        foreach (explode("\0", rtrim($entries, "\0")) as $entry) {
+            if (preg_match('/^(\d+) ([0-9a-f]+) ([123])\t(.*)$/s', $entry, $match) !== 1 || $match[4] !== $path) {
+                throw new CodiwareException('Unexpected conflict index entry.', 'merge_unsupported', 400);
+            }
+            if (!in_array($match[1], ['100644', '100755'], true)) {
+                throw new CodiwareException('Symbolic-link and submodule conflicts cannot be edited as text.', 'merge_unsupported', 400);
+            }
+            $name = ['1' => 'base', '2' => 'ours', '3' => 'theirs'][$match[3]];
+            $sides[$name] = ['exists' => true, 'content' => $this->run($root, ['cat-file', 'blob', $match[2]])];
+        }
+        $exists = is_file($abs);
+        $content = $exists ? @file_get_contents($abs) : '';
+        if ($content === false) {
+            throw new CodiwareException('Cannot read merge result.', 'read_failed', 500);
+        }
+        foreach (array_merge(array_column($sides, 'content'), [$content]) as $text) {
+            if (strlen($text) > (int)$this->config->get('MAX_UPLOAD_BYTES', 52428800)) {
+                throw new CodiwareException('Conflict file exceeds maximum allowed size.', 'too_large', 413);
+            }
+            if (str_contains($text, "\0") || preg_match('//u', $text) !== 1) {
+                throw new CodiwareException('Binary or non-UTF-8 conflicts cannot be edited as text. Use Git externally to resolve this file.', 'merge_unsupported', 400);
+            }
+        }
+        $gitDir = trim($this->run($root, ['rev-parse', '--absolute-git-dir']));
+        $rebasing = is_dir($gitDir . DIRECTORY_SEPARATOR . 'rebase-merge') || is_dir($gitDir . DIRECTORY_SEPARATOR . 'rebase-apply');
+        return [
+            'path' => $path,
+            ...$sides,
+            'result' => $content,
+            'deleted' => !$exists,
+            'rebasing' => $rebasing,
+            'token' => hash('sha256', $entries . "\0" . ($exists ? 'file' : 'deleted') . "\0" . $content),
+        ];
+    }
+
+    /** Save without staging by default; completing explicitly marks only this path resolved. */
+    public function saveConflict(WorkspaceRoot $root, string $path, string $content, string $token, bool $complete, bool $deleted): array
+    {
+        $state = $this->conflict($root, $path);
+        if (!hash_equals($state['token'], $token)) {
+            throw new CodiwareException('The file or conflict changed on disk. Keep a copy of your result, then close and reopen the merge tab before saving.', 'merge_stale', 409);
+        }
+        if ($complete && !$deleted && preg_match('/^(?:\xEF\xBB\xBF)?(?:<{7,}|={7,}|>{7,}|\|{7,})(?:[ \r].*)?$/m', $content) === 1) {
+            throw new CodiwareException('Resolve all conflict markers before completing the merge.', 'merge_unresolved', 409);
+        }
+        $guard = new PathGuard($this->config);
+        if ($deleted) {
+            $abs = $guard->resolveInside($root, $state['path'], false);
+            if (is_file($abs) && !@unlink($abs)) {
+                throw new CodiwareException('Cannot delete merge result.', 'delete_failed', 500);
+            }
+        } else {
+            (new FileService($guard, $this->config))->writeText($root, $state['path'], $content);
+        }
+        if ($complete) {
+            $this->run($root, ['--literal-pathspecs', 'add', '-A', '--', $state['path']]);
+            return ['resolved' => true];
+        }
+        return ['resolved' => false, 'token' => $this->conflict($root, $state['path'])['token']];
     }
 
     /**

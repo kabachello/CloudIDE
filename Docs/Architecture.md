@@ -115,7 +115,11 @@ The resolved workspace id becomes the namespace for local browser state: opened 
 
 Future multi-root support uses the same resolver. The initial `repo/{workspacePath}` remains the primary workspace; optional secondary roots can be added from the allowed root menu and persisted per primary workspace.
 
-When a Git workspace is opened, the shell also evaluates the optional `?branch=` query parameter before the SPA starts. If the parameter is missing, the current branch is kept as-is. If it is present and differs from the current branch, the server performs the checkout during shell bootstrap and injects both the resulting git status and the checkout console block into the boot payload. This lets external links open a repository directly on a specific branch without forcing the client to do an extra round trip after rendering.
+When a Git workspace is opened, the shell evaluates `?branch=` only when `GIT.ALLOW_BRANCH_URL_PARAMETER` is enabled (default `false`). Otherwise the parameter is ignored and the current branch is kept as-is. If enabled and the requested branch differs from the current branch, the server performs the checkout during shell bootstrap and injects both the resulting Git status and checkout console block into the boot payload.
+
+Likewise, `?worktree={title}` is accepted only when `GIT.ALLOW_WORKTREE_URL_PARAMETER` is enabled (default `false`). The ExFace integration enables both parameters. Worktrees are resolved before branch checkout, so a combined link checks out the branch only in the selected worktree. Titles match directory basenames from `git worktree list --porcelain -z`; ambiguous or missing titles open the configured repository unchanged, suppress branch checkout and activate the Git panel with a persistent error.
+
+Interactive switching uses `/repo/{workspacePath...}/worktrees/{title}/` independently of the query-parameter gates. The repository is resolved first, then its linked worktree. The worktree route accepts URLs with or without a trailing slash and is registered before the greedy repository-only route. The selector preserves the encoded host-facing repository path from the current URL, rather than a normalized boot path, and removes branch/worktree query parameters during navigation. Every root-scoped API call includes `root={original-alias}&worktree={title}`; `WorkspaceResolver` validates the original allowed root first, then accepts only a registered linked worktree of that repository. `PathGuard` enforces paths inside the selected worktree, not the original repository. The shell's `workspace.path` is the selected directory; browser workspace settings additionally include the worktree title so tab restoration and explorer state do not leak across worktrees. Both `.git` directories and `.git` files mark Git roots.
 
 If the requested branch name is a remote-tracking ref such as `origin/1.x-dev`, the server must not leave the repository in detached HEAD mode. Instead, it resolves that remote ref to the matching local branch name (`1.x-dev`) and checks it out as a tracking branch. The same normalization is used by the interactive branch chooser and by `?branch=` deep links so both entry points behave identically.
 
@@ -191,6 +195,8 @@ Git operations should use `symfony/process` directly with argument arrays. This 
 
 All browser dependencies must be available through Composer, either shipped in this package or installed through Asset Packagist. Runtime CDN loading is avoided.
 
+The root `includes.json` registers bundled third-party packages and their shipped transitive dependencies for the axenox.PackageManager license BOM. Keep exact versions and license metadata synchronized with the shipped manifests; license file paths are relative to the installation's `vendor/` directory. Composer-managed dependencies remain declared in `composer.json` rather than duplicated in this registry.
+
 | Component | License | Purpose |
 |---|---|---|
 | Monaco Editor | MIT | Code editor, diff editor, search/replace, line numbers, go to line, wrapping, JSON/JS/HTML/CSS/SQL support, extensible PHP tokenization/autocomplete |
@@ -201,7 +207,7 @@ All browser dependencies must be available through Composer, either shipped in t
 | Font Awesome 4 | MIT/OFL | Default icon set compatible with ExFace |
 | MDI SVG icons | Apache 2.0 | Supplemental file, Git, and panel icons |
 
-Monaco is loaded through its AMD loader directly from served vendor assets. The asset controller must support Monaco worker URLs and cache headers so the editor works without a build step.
+Monaco Editor 0.57.0 is bundled in `public/monaco/node_modules/monaco-editor/`, including its prebuilt `min/` AMD distribution, declarations and license notices. It is loaded through the shared `public/js/editors/monacoLoader.js`; the host's `INCLUDES.MONACO_JS_BASE` override remains supported. Updating the bundle is a maintainer task; Composer installations require no npm install or build step. The asset controller must support Monaco worker URLs and cache headers.
 
 ## Web API
 
@@ -212,6 +218,7 @@ All routes are relative to the configured base path, shown here as `/codiware`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/repo/{workspacePath...}` | Required IDE entry point. Resolves workspace, optionally checks out `?branch=...`, serves SPA shell, injects boot config. |
+| `GET` | `/repo/{workspacePath...}/worktrees/{title}/` | Interactive worktree entry; independent of the optional URL query-parameter gates. |
 | `GET` | `/assets/{assetPath...}` | Serves Codiware static files and approved vendor browser assets. |
 
 ### Configuration and Translations
@@ -255,19 +262,28 @@ The default filename of that archive is derived from the workspace alias in the 
 
 Git endpoints are enabled only when the selected root is inside a Git repository. The Git panel is permanently visible for Git roots and hidden or disabled for non-Git roots.
 
+All worktree UI shares the Git-enabled repository gate: footer selector, worktree menus, merge-back controls, header title and worktree-error panel activation. Plain folders, or hosts with `GIT.ENABLED: false`, ignore Git/worktree shell parameters without bootstrapping Git operations or exposing worktree state.
+
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/git/status?root=` | Changed, staged, untracked, conflicted files; branch; upstream, ahead/behind counters and unpublished-branch metadata. |
+| `GET` | `/git/status?root=` | Changed, staged, untracked, conflicted files; branch; upstream, ahead/behind counters, unpublished-branch metadata and pending merge/cherry-pick `operation`. |
 | `GET` | `/git/diff?root=&path=&staged=` | Returns old/new content and diff metadata for Monaco diff editor. |
+| `GET` | `/git/conflict?root=&path=` | Returns base/ours/theirs from unmerged index stages 1/2/3, the working result, missing-side flags, rebase context and a snapshot token. |
+| `PUT` | `/git/conflict?root=` | Saves `{path, content, token, deleted?, complete?}`. Saving retains unmerged stages; explicit completion stages only this path and never commits or continues an operation. |
 | `GET` | `/git/blame?root=&path=` | Returns the last committed author, time and commit metadata for every line of a validated text file. |
 | `POST` | `/git/discard` | Discards one or more files. Later supports optional hunk-level discard. |
 | `POST` | `/git/stage` | Stages one or more files. |
 | `POST` | `/git/unstage` | Unstages one or more files. |
 | `POST` | `/git/commit` | Commits staged changes with message and configured author name/email. |
+| `POST` | `/git/finish-operation` | Accepts `{token, abort, message?}` to abort or finish the reviewed merge/cherry-pick in the selected checkout. Refuses stale operation tokens and continuation with unresolved index entries. |
 | `POST` | `/git/amend` | Amends the last commit. |
 | `POST` | `/git/push` | Pushes the current branch; local branches without upstream are published via `git push -u <remote> <branch>`. |
 | `POST` | `/git/fetch` | Fetches all remotes and tags and prunes deleted remote-tracking refs without changing the current branch. |
 | `GET` | `/git/branches?root=` | Lists local/remote branches and current branch. |
+| `GET` | `/git/worktrees?root=` | Lists the main repository and registered linked worktrees with title, path, branch, main/locked/missing flags. |
+| `POST` | `/git/create-worktree` | Creates `{main-repo-path}.worktrees/{title}`, reusing its branch or creating it from HEAD. |
+| `POST` | `/git/delete-worktree` | Removes an inactive, clean, unlocked linked worktree; optionally accepts its expected `branch` to safely delete that local branch too. Never forces removal. |
+| `POST` | `/git/merge-worktree` | Merges the selected linked worktree's reviewed HEAD into the branch currently checked out in the main repository; never pushes or deletes a worktree. |
 | `POST` | `/git/checkout` | Checks out an existing branch or creates a new branch. |
 | `POST` | `/git/delete-branch` | Deletes one local branch or one remote branch selected in the branch chooser. |
 | `POST` | `/git/cherry-pick` | Cherry-picks one commit into the current branch. |
@@ -281,11 +297,21 @@ For future multi-root workspaces, the Git panel should show one repository selec
 
 After a successful discard, the Git panel emits a `git:file-discarded` event for every restored path. `TabManager` listens to this event and closes all open diff tabs for that repository path, regardless of whether they show staged or working-tree diffs. Regular file tabs remain open because the file itself still exists.
 
-The branch name shown at the top of the Git panel and in the footer status bar acts as the entry point to one shared branch chooser. The chooser loads `/git/branches`, groups local and remote refs, and opens a submenu for each branch instead of checking it out immediately. That submenu currently offers `Checkout`, `Merge into current branch`, and `Delete branch`. Current local branches keep checkout and delete visible but disabled; all destructive delete actions require an explicit confirmation prompt.
+Branch and worktree management, merge-back safety, and Git-specific status-bar
+behavior are documented in the [Git panel guide](Panels/Git_panel.md).
 
-Selecting a remote branch from that chooser must attach the user to a real local branch instead of checking out the remote ref verbatim. The back end therefore maps a remote entry like `origin/feature/demo` to the local branch `feature/demo` and performs a tracked checkout. This prevents the UI from falling into detached HEAD after a remote branch was chosen while still preserving the remote name in the menu.
-
-The shared branch chooser also includes a `Create branch` action. It asks for the new branch name and calls `/git/checkout` with `create: true`, optionally passing a `start_point` so the same flow can create branches either from the current `HEAD` or from a commit selected in history. Newly created branches start without an upstream; status marks them as `unpublished`, the Git panel labels the promoted push action `Push branch`, and the first push publishes the branch with `git push -u` so later pushes use the regular `Push` mode again.
+Status `operation` is `null` or `{type, conflicts, ready, message, token}` for a
+merge or cherry-pick. It reads per-worktree Git state, not just unmerged filenames:
+the operation remains visible after all conflicts are staged, even if the index
+matches HEAD. Rebase state is excluded from this merge/cherry-pick workflow.
+The token identifies the operation's HEAD, merge/pick head and sequencer todo.
+Abort invokes only `git merge --abort` or `git cherry-pick --abort`, never a hard
+reset. Completion creates the merge commit or runs `git cherry-pick --continue`
+with a noninteractive editor; the latter retains original authorship/message and
+correctly advances Git's sequencer. The host identity supplies the committer.
+Failures retain console output and refresh status, including when a later
+cherry-pick in a sequence encounters another conflict. Confirmed abort closes
+merge tabs and affected diff/clean file tabs, while preserving dirty regular tabs.
 
 The Git toolbar provides an explicit remote-sync action between Pull and History. It runs `git fetch --all --tags --prune`, injects the captured output into the console, refreshes status and any loaded history panel, and therefore updates remote branch tips, tags and deleted remote refs without checking out or merging another branch. Commit details calculate containment across both local and remote-tracking branches so users can see every known branch containing a selected commit.
 
@@ -417,6 +443,31 @@ Inside Monaco-based code editor tabs, the document outline is implemented as an 
 - Code editor for PHP, JavaScript, HTML, SQL, JSON, CSS, XML, YAML, and unknown text files.
 - [Markdown editor](Editors/Markian.md); features and integration are documented in its dedicated guide.
 - Image preview/editor for common image formats with zoom, fit-to-screen, download, and future crop/resize extension points.
+- Explicit Monaco merge editor (`codiware.merge`) for conflicted text files, opened automatically from Git rows and their shared context menu. It uses the shipped Monaco bundle without a build step.
+
+The merge editor shows read-only current/ours and incoming/theirs inputs above an
+editable working-tree result, with an optional common-ancestor pane. It preserves
+existing automatic merges and saved manual work. Conflict markers (including
+diff3/zdiff3, custom widths and CRLF) provide per-block ours/theirs/both choices,
+plus base where present. Choices are undoable. An external conflict selector and
+resolution toolbar provide keyboard/screen-reader access alongside inline actions.
+Git's actual stage roles are retained during rebase, with explicit explanatory labels.
+Source titles retain the loaded conflict-marker labels (including HEAD and the
+incoming revision); long hash prefixes are shortened to eight characters with
+the full label in a tooltip. After successful completion, `TabManager` reloads
+Git status and opens the next unresolved path, wrapping when necessary. Failed
+saves and ordinary progress saves do not advance; switching tabs during the
+request suppresses automatic navigation.
+
+Merge tabs use the existing tab lifecycle and per-resource save queue but write
+through `/git/conflict`, not `/files/write`. They are not restored or pinned, like
+diff tabs. The endpoint validates paths through `PathGuard`, uses literal Git
+pathspecs, and rejects stale index/working-file snapshots before writing. Completion
+rejects remaining marker lines unless deletion is explicitly selected. Missing
+stages represent additions/deletions, not empty files; empty results and deleted
+results are distinct. Binary/non-UTF-8, symlink and submodule conflicts fail explicitly
+and require external resolution. A failed save keeps the editor contents available;
+if the snapshot has changed, users must preserve their result and reopen.
 
 All editor tabs show unsaved state, restore from the previous browser session, and expose the absolute resolved path in a hover tooltip over the tab title. Text editors support search/replace within the file and word-wrap toggle. Code editors show line numbers and support go-to-line shortcuts.
 
@@ -622,6 +673,8 @@ Config keys are normalized to uppercase. Nested JSON objects are flattened to do
   "THEME.ALLOW_USER_OVERRIDE": true,
   "THEME.SKIN": null,
   "GIT.ENABLED": true,
+  "GIT.ALLOW_BRANCH_URL_PARAMETER": false,
+  "GIT.ALLOW_WORKTREE_URL_PARAMETER": false,
   "GIT.AUTHOR_NAME": null,
   "GIT.AUTHOR_EMAIL": null,
   "GIT.DEFAULT_HISTORY_LIMIT": 100,

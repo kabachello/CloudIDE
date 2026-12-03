@@ -1,4 +1,4 @@
-# Codiware
+takian # Codiware
 
 A self-contained, embeddable web IDE delivered as a single PSR-15 middleware
 plus a dependency-free SPA. Codiware is designed to be mounted under an
@@ -13,7 +13,7 @@ workbench) and operate on a configurable set of workspace folders.
 - Cropper.js image editing with crop, exact pixel resizing, aspect lock,
   zoom/fit, undo/redo and reset, installed through Asset Packagist without a build step
 - Git source-control panel (status, stage / unstage / discard, commit, amend,
-  push, branches, history) over the local `git` CLI
+  push, branches, worktrees, history) over the local `git` CLI
 - Workspace-wide search and search-and-replace with regex / case options
 - In-IDE console with a deny-by-default allowlist + operator-curated presets
 - Light/dark themes via CSS custom properties; per-locale translations
@@ -34,10 +34,10 @@ workbench) and operate on a configurable set of workspace folders.
 composer require axenox/codiware
 ```
 
-The package depends on `npm-asset/*` packages for optional front-end editors.
-The `composer.json` already enables [Asset Packagist](https://asset-packagist.org)
-so `npm-asset/monaco-editor` and friends can be installed alongside PHP
-packages.
+Monaco Editor 0.57.0 is bundled with its prebuilt browser assets; no npm install
+or compilation is required. Other front-end dependencies use `npm-asset/*`
+packages through [Asset Packagist](https://asset-packagist.org), enabled in
+`composer.json`.
 
 ## Mount in a host
 
@@ -64,6 +64,9 @@ unchanged to the next handler.
 `GET {basePath}/repo/{workspacePath...}` returns the SPA shell with a boot
 payload describing the requested workspace, user, theme, locale, and enabled
 extensions. All subsequent API calls go to other `{basePath}/...` routes.
+
+Git branch and worktree selection also affects IDE URLs. See the
+[Git panel guide](Docs/Panels/Git_panel.md) for URL options and Git workflows.
 
 ## Configuration
 
@@ -98,6 +101,8 @@ Key options:
 | `DENY_PATTERNS` | `fnmatch` patterns rejected by `PathGuard`. |
 | `MAX_UPLOAD_BYTES` | Per-file upload limit. |
 | `GIT.BINARY` | Path to the `git` executable. |
+| `GIT.ALLOW_BRANCH_URL_PARAMETER` | Accept `?branch=` on IDE entry URLs (default `false`). |
+| `GIT.ALLOW_WORKTREE_URL_PARAMETER` | Accept `?worktree=` on IDE entry URLs (default `false`). |
 | `CONSOLE.ALLOW_PATTERNS` | Regex allowlist for raw console commands. |
 | `CONSOLE.PRESETS` | `[{label, command}]` shortcuts always allowed. |
 | `THEME.DEFAULT` | `light` or `dark`. |
@@ -172,6 +177,17 @@ Focused image and save-lifecycle tests run with:
 node --test Tests/image-editor.test.mjs Tests/save-queue.test.mjs
 ```
 
+Worktree tests use isolated temporary Git repositories and do not touch the
+current checkout:
+
+```bash
+node --test Tests/worktrees.test.mjs
+php Tests/worktrees.test.php
+```
+
+For a worktree without its own `vendor/` directory, pass the host Composer
+autoload file as the first argument to the PHP test.
+
 The Markdown editor uses Markian, installed through `axenox/markian`. Its built-in
 Codiware theme matches the IDE's colors, square frame, document spacing, and
 toolbar icons. `INCLUDES.PREVIEW_CSS` supplies rendered-document CSS;
@@ -180,7 +196,7 @@ vendor-relative URLs. Content CSS classes apply only to rendered documents.
 
 Code and Mermaid extensions load automatically. Set `MARKIAN.CODE` or
 `MARKIAN.MERMAID` to `false` in the Markdown extension settings to opt out.
-Mermaid rendering also needs a host-provided `INCLUDES.MERMAID_JS` URL. It is
+Mermaid-syntax rendering uses Pele and needs a host-provided `INCLUDES.PELE_JS` URL to `pele.global.js`. It is
 passed as Markian's `source` string, with runtime API checks instead of a version
 setting. The ExFace integration supplies its local renderer; standalone hosts
 must configure one.
